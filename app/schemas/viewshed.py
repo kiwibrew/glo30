@@ -41,6 +41,42 @@ class ViewshedRequest(BaseModel):
         return self.observer_coordinates[1]
 
 
+class AntennaViewshedRequest(ViewshedRequest):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "observer_coordinates": [174.3160641, -41.20547377],
+                "observer_height_agl_m": 6,
+                "target_height_agl_m": 0,
+                "radius_m": 10_000,
+                "azimuth_deg": 170,
+                "horizontal_beamwidth_deg": 30,
+                "vertical_beamwidth_deg": 30,
+                "downtilt_deg": 5,
+            }
+        }
+    )
+
+    azimuth_deg: float = Field(ge=0, lt=360, description="True bearing clockwise from north.")
+    horizontal_beamwidth_deg: float = Field(
+        gt=0, le=360, description="Full azimuth width in degrees. Use 360 for all bearings."
+    )
+    vertical_beamwidth_deg: float = Field(
+        gt=0, le=180, description="Full elevation width in degrees."
+    )
+    downtilt_deg: float = Field(
+        ge=-90, le=90, description="Beam centre tilt in degrees. Positive tilts down."
+    )
+
+    @property
+    def beam_upper_elevation_deg(self) -> float:
+        return min(90.0, -self.downtilt_deg + self.vertical_beamwidth_deg / 2)
+
+    @property
+    def beam_lower_elevation_deg(self) -> float:
+        return max(-90.0, -self.downtilt_deg - self.vertical_beamwidth_deg / 2)
+
+
 class ViewshedProperties(BaseModel):
     observer_height_agl_m: float
     observer_coordinates: tuple[float, float]
@@ -54,6 +90,15 @@ class ViewshedProperties(BaseModel):
     refraction_coefficient: float
 
 
+class AntennaViewshedProperties(ViewshedProperties):
+    azimuth_deg: float
+    horizontal_beamwidth_deg: float
+    vertical_beamwidth_deg: float
+    downtilt_deg: float
+    beam_upper_elevation_deg: float
+    beam_lower_elevation_deg: float
+
+
 class GeoJSONGeometry(BaseModel):
     type: Literal["Polygon", "MultiPolygon"]
     coordinates: list[Any]
@@ -63,3 +108,7 @@ class GeoJSONFeature(BaseModel):
     type: Literal["Feature"] = "Feature"
     properties: ViewshedProperties
     geometry: GeoJSONGeometry
+
+
+class AntennaViewshedFeature(GeoJSONFeature):
+    properties: AntennaViewshedProperties

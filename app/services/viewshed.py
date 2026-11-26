@@ -26,6 +26,9 @@ from shapely.ops import transform, unary_union
 from app.config import Settings
 from app.exceptions import DemCoverageError, RadiusLimitError, ViewshedProcessingError
 from app.schemas.viewshed import (
+    AntennaViewshedFeature,
+    AntennaViewshedProperties,
+    AntennaViewshedRequest,
     GeoJSONFeature,
     GeoJSONGeometry,
     ViewshedProperties,
@@ -51,6 +54,8 @@ class ViewshedProcessor:
         self,
         tile_paths: list[Path],
         request: ViewshedRequest,
+        *,
+        beam: AntennaViewshedRequest | None = None,
     ) -> ProcessedViewshed:
         local_crs = self._local_crs(request.longitude, request.latitude)
         transform_affine, width, height = self._output_grid(request.radius_m)
@@ -79,8 +84,16 @@ class ViewshedProcessor:
             circle = self._circle_mask(width, height, transform_affine, request.radius_m)
             valid_dem = dem != DEM_NODATA
             visible &= circle & valid_dem
+            if beam is not None:
+                self._apply_antenna_beam(visible, dem, transform_affine, local_crs, beam)
             visible_pixel_count = int(np.count_nonzero(visible))
             if visible_pixel_count == 0:
+                if beam is not None:
+                    return ProcessedViewshed(
+                        geometry={"type": "MultiPolygon", "coordinates": []},
+                        visible_pixel_count=0,
+                        visible_area_sq_km=0.0,
+                    )
                 raise ViewshedProcessingError("The viewshed calculation produced no visible cells")
 
             geometry = self._polygonize(visible, output_transform)
@@ -202,9 +215,6 @@ class ViewshedProcessor:
         visible_path: Path,
         request: ViewshedRequest,
     ) -> None:
-        curvature_coefficient = (
-            1.0 - self.settings.refraction_coefficient if self.settings.earth_curvature else 0.0
-        )
         command = [
             self.settings.gdal_viewshed_path,
             "-q",
@@ -217,7 +227,7 @@ class ViewshedProcessor:
             "-md",
             str(request.radius_m),
             "-cc",
-            str(curvature_coefficient),
+            str(self._curvature_coefficient()),
             "-iv",
             "0",
             "-vv",
@@ -252,6 +262,57 @@ class ViewshedProcessor:
                 message = f"{message}: {detail}"
             raise ViewshedProcessingError(message)
 
+    def _curvature_coefficient(self) -> float:
+        return 1.0 - self.settings.refraction_coefficient if self.settings.earth_curvature else 0.0
+
+    def _apply_antenna_beam(
+        self,
+        visible: np.ndarray[Any, np.dtype[np.bool_]],
+        dem: np.ndarray[Any, np.dtype[np.float32]],
+        affine: Any,
+        local_crs: CRS,
+        request: AntennaViewshedRequest,
+    ) -> None:
+        height, width = dem.shape
+        x, y = self._cell_centres(width, height, affine)
+        if request.horizontal_beamwidth_deg < 360:
+            bearing_offset = np.arctan2(x[None, :], y[:, None])
+            np.degrees(bearing_offset, out=bearing_offset)
+            bearing_offset %= 360
+            bearing_offset += 180 - request.azimuth_deg
+            bearing_offset %= 360
+            bearing_offset -= 180
+            np.abs(bearing_offset, out=bearing_offset)
+            visible &= bearing_offset <= request.horizontal_beamwidth_deg / 2
+            del bearing_offset
+
+        observer_row, observer_column = height // 2, width // 2
+        observer_height = float(dem[observer_row, observer_column]) + request.observer_height_agl_m
+        distance = np.hypot(x[None, :], y[:, None])
+        # GDAL divides its curvature coefficient by twice the projected CRS semi-major axis.
+        ellipsoid = local_crs.ellipsoid
+        assert ellipsoid is not None  # The local CRS uses the WGS 84 datum.
+        diameter = 2 * ellipsoid.semi_major_metre
+        elevation = np.square(distance)
+        elevation *= self._curvature_coefficient() / diameter
+        np.subtract(dem, elevation, out=elevation)
+        elevation += request.target_height_agl_m - observer_height
+        np.arctan2(elevation, distance, out=elevation)
+        np.degrees(elevation, out=elevation)
+        visible &= elevation >= request.beam_lower_elevation_deg
+        visible &= elevation <= request.beam_upper_elevation_deg
+        visible[observer_row, observer_column] = False
+
+    @staticmethod
+    def _cell_centres(
+        width: int,
+        height: int,
+        affine: Any,
+    ) -> tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]]]:
+        columns = np.arange(width, dtype=np.float64) + 0.5
+        rows = np.arange(height, dtype=np.float64) + 0.5
+        return affine.c + columns * affine.a, affine.f + rows * affine.e
+
     @staticmethod
     def _circle_mask(
         width: int,
@@ -259,10 +320,7 @@ class ViewshedProcessor:
         affine: Any,
         radius_m: float,
     ) -> np.ndarray[Any, np.dtype[np.bool_]]:
-        columns = np.arange(width, dtype=np.float64) + 0.5
-        rows = np.arange(height, dtype=np.float64) + 0.5
-        x_coordinates = affine.c + columns * affine.a
-        y_coordinates = affine.f + rows * affine.e
+        x_coordinates, y_coordinates = ViewshedProcessor._cell_centres(width, height, affine)
         return (y_coordinates[:, None] ** 2 + x_coordinates[None, :] ** 2) <= radius_m**2
 
     def _polygonize(
@@ -299,7 +357,12 @@ class ViewshedService:
         self.processor = processor
         self.settings = settings
 
-    async def create(self, request: ViewshedRequest) -> GeoJSONFeature:
+    async def create(
+        self,
+        request: ViewshedRequest,
+        *,
+        beam: AntennaViewshedRequest | None = None,
+    ) -> GeoJSONFeature:
         if request.radius_m > self.settings.max_radius_m:
             raise RadiusLimitError(
                 f"radius_m must not exceed {self.settings.max_radius_m:g} metres"
@@ -309,7 +372,7 @@ class ViewshedService:
             request.latitude,
             request.radius_m,
         )
-        processed = await asyncio.to_thread(self.processor.process, tile_paths, request)
+        processed = await asyncio.to_thread(self.processor.process, tile_paths, request, beam=beam)
         return GeoJSONFeature(
             properties=ViewshedProperties(
                 observer_height_agl_m=request.observer_height_agl_m,
@@ -323,6 +386,21 @@ class ViewshedService:
                 refraction_coefficient=self.settings.refraction_coefficient,
             ),
             geometry=GeoJSONGeometry.model_validate(processed.geometry),
+        )
+
+    async def create_antenna(self, request: AntennaViewshedRequest) -> AntennaViewshedFeature:
+        viewshed = await self.create(request, beam=request)
+        return AntennaViewshedFeature(
+            properties=AntennaViewshedProperties(
+                **viewshed.properties.model_dump(),
+                azimuth_deg=request.azimuth_deg,
+                horizontal_beamwidth_deg=request.horizontal_beamwidth_deg,
+                vertical_beamwidth_deg=request.vertical_beamwidth_deg,
+                downtilt_deg=request.downtilt_deg,
+                beam_upper_elevation_deg=request.beam_upper_elevation_deg,
+                beam_lower_elevation_deg=request.beam_lower_elevation_deg,
+            ),
+            geometry=viewshed.geometry,
         )
 
 

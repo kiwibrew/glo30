@@ -54,6 +54,7 @@ All application endpoints use the `/api/v1` prefix and require an active account
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/health` | None | Service health response. |
 | `POST` | `/api/v1/viewsheds` | Observer, heights, and radius JSON body. | A visible-area GeoJSON Feature. |
+| `POST` | `/api/v1/antenna-viewsheds` | Viewshed inputs plus beam azimuth, widths, and downtilt. | A GeoJSON Feature showing visible terrain inside the beam. |
 | `POST` | `/api/v1/elevations` | Up to 1,000 longitude/latitude pairs. | Native elevations, availability, and source provenance. |
 | `POST` | `/api/v1/area-horizon` | Observer ASL height and target geometry. | Radio-horizon outcome, evidence, coverage, and source provenance. |
 | `POST` | `/api/v1/area-max-elevation` | Polygon or MultiPolygon geometry. | Highest native elevation, cell centre, coverage, and source provenance. |
@@ -100,6 +101,27 @@ The response has this shape:
 ```
 
 Send API credentials in `Authorization: Bearer TOKEN`. The application tries a persistent token first, then accepts an access-type JWT from `POST /token`. Inactive accounts receive HTTP 403.
+
+### Antenna-beam viewshed
+
+`POST /api/v1/antenna-viewsheds` accepts the same observer position, heights, and radius as a standard viewshed. Swagger supplies this request example:
+
+```json
+{
+  "observer_coordinates": [174.3160641, -41.20547377],
+  "observer_height_agl_m": 6,
+  "target_height_agl_m": 0,
+  "radius_m": 10000,
+  "azimuth_deg": 170,
+  "horizontal_beamwidth_deg": 30,
+  "vertical_beamwidth_deg": 30,
+  "downtilt_deg": 5
+}
+```
+
+Azimuth is a true bearing clockwise from north and accepts 0° up to but excluding 360°. The full horizontal and vertical widths must be positive and can reach 360° and 180°, respectively. A horizontal width of 360° accepts every bearing. Downtilt accepts −90° through +90°, with positive values pointing below horizontal.
+
+The calculation applies a hard-edged beam to terrain visibility. Terrain outside the beam can still block line of sight. The operation models geometry only and provides no radio propagation estimates. The response includes the standard viewshed properties, the beam inputs, and the upper and lower beam elevations. A beam with no visible terrain returns HTTP 200 with zero area and pixels and an empty MultiPolygon.
 
 ### Error handling
 
